@@ -5,6 +5,7 @@ from email.message import EmailMessage
 import pymysql
 from pymysql.cursors import DictCursor
 
+
 # --- Gmail Configuration ---
 SENDER_EMAIL = os.getenv("GMAIL_USER", "mikehwsnow@gmail.com")
 # 16-character Gmail App Password with no spaces
