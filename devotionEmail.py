@@ -3,172 +3,242 @@ import json
 import os
 import smtplib
 import ssl
-import urllib.error
 import urllib.parse
 import urllib.request
 from email.message import EmailMessage
+from string import Template
 import pymysql
-from pymysql.cursors import DictCursor
 
-# --- Gmail Configuration ---
-SENDER_EMAIL = os.getenv("GMAIL_USER", "mikehwsnow@gmail.com")
-# 16-character Gmail App Password with no spaces
-APP_PASSWORD = os.getenv("GMAIL_APP_PASSWORD", "yislfiebornyquxj").replace(" ", "")
+# ------------------------------------------------------------------------------
+# CONFIGURATION
+# ------------------------------------------------------------------------------
+DRY_RUN = False  # Set to False to actually send emails and update used_count
 
-# --- Dry Run Configuration ---
-# Set DRY_RUN=1 (or true/yes) in your environment to preview without sending
-DRY_RUN = os.getenv("DRY_RUN", "false").strip().lower() in ("1", "true", "yes")
-PREVIEW_HTML_PATH = "devotional_preview.html"
-
-# --- MySQL Configuration ---
-# Use "fastsnowboarder.com" when running locally on your Mac.
-# Use "localhost" if running directly on the server via SSH or cron.
 DB_CONFIG = {
-    "host": os.getenv("MYSQL_HOST", "fastsnowboarder.com"),
-    "user": os.getenv("MYSQL_USER", "fastsnow_devotion"),
-    "password": os.getenv("MYSQL_PASSWORD", "password123123"),
-    "database": os.getenv("MYSQL_DB", "fastsnow_devotion"),
+    "host": os.environ.get("DEVOTION_DB_HOST", "fastsnowboarder.com"),  # use fastsnowboarder.com remotely
+    "user": os.environ.get("DEVOTION_DB_USER", "fastsnow_devotion"),
+    "password": os.environ.get("DEVOTION_DB_PASS", "password123123"),
+    "database": os.environ.get("DEVOTION_DB_NAME", "fastsnow_devotion"),
     "charset": "utf8mb4",
-    "cursorclass": DictCursor,
+    "cursorclass": pymysql.cursors.DictCursor,
 }
 
-# Supported translations on bible-api.com include: "web", "bsb", "kjv", "asv", "bbe"
-BIBLE_TRANSLATION = os.getenv("BIBLE_TRANSLATION", "bsb")
+SMTP_HOST = "smtp.gmail.com"
+SMTP_PORT = 465
+SENDER_EMAIL = os.environ.get("DEVOTION_SENDER_EMAIL", "your_email@gmail.com")
+SENDER_NAME = "Daily Grace Devotional"
+APP_PASSWORD = os.environ.get("DEVOTION_APP_PASSWORD", "your_16_char_app_password").replace(" ", "")
 
+PREVIEW_FILE = "devotional_preview.html"
 
-def fetch_bible_verse(verse_ref: str, translation: str = BIBLE_TRANSLATION) -> dict | None:
-    """Fetches verse text and metadata from bible-api.com for a given reference."""
-    encoded_ref = urllib.parse.quote(verse_ref.strip())
-    url = f"https://bible-api.com/{encoded_ref}?translation={translation}"
-    req = urllib.request.Request(url, headers={"User-Agent": "DailyDevotionalScript/1.0"})
-
-    try:
-        with urllib.request.urlopen(req, timeout=10) as response:
-            data = json.loads(response.read().decode("utf-8"))
-            text = (data.get("text") or "").strip()
-            reference = (data.get("reference") or verse_ref).strip()
-            trans_name = (data.get("translation_id") or translation).upper()
-            if text:
-                return {
-                    "text": text,
-                    "reference": reference,
-                    "translation": trans_name,
-                }
-    except (urllib.error.URLError, json.JSONDecodeError, TimeoutError) as e:
-        print(f"Warning: Could not fetch verse text for '{verse_ref}': {e}")
-
-    return None
-
-
-def build_email_bodies(devotional: dict, verse_data: dict | None) -> tuple[str, str]:
-    """Returns (text_body, html_body) for a devotional record."""
-    title = devotional["title"].strip()
-    message = devotional["message"].strip()
-    verse_ref = (devotional.get("verse_ref") or "").strip()
-
-    # Plain-text version
-    if verse_data:
-        verse_text = (
-            f'"{verse_data["text"]}"\n'
-            f'— {verse_data["reference"]} ({verse_data["translation"]})\n\n'
-        )
-    elif verse_ref:
-        verse_text = f"{verse_ref}\n\n"
-    else:
-        verse_text = ""
-
-    text_body = f"{title}\n\n{verse_text}{message}\n"
-
-    # Safely escape content for HTML and preserve line breaks
-    safe_title = html.escape(title)
-    safe_message = html.escape(message).replace("\n", "<br>\n")
-
-    verse_html = ""
-    if verse_data:
-        safe_v_text = html.escape(verse_data["text"]).replace("\n", "<br>\n")
-        safe_v_ref = html.escape(f'{verse_data["reference"]} ({verse_data["translation"]})')
-        verse_html = (
-            '<div style="margin: 20px 0; padding: 16px 20px; '
-            'border-left: 4px solid #00008B; background-color: #F4F7FA; '
-            'border-radius: 0 6px 6px 0;">'
-            f'<p style="margin: 0 0 8px 0; color: #00008B; font-style: italic; font-size: 16px; line-height: 1.6;">'
-            f'&ldquo;{safe_v_text}&rdquo;</p>'
-            f'<p style="margin: 0; color: #003366; font-size: 14px; font-weight: bold;">'
-            f'&mdash; {safe_v_ref}</p>'
-            '</div>'
-        )
-    elif verse_ref:
-        safe_ref = html.escape(verse_ref)
-        verse_html = (
-            '<div style="margin: 20px 0; padding: 12px 16px; '
-            'border-left: 4px solid #00008B; background-color: #F4F7FA; '
-            'color: #00008B; font-weight: bold; font-size: 15px;">'
-            f'{safe_ref}</div>'
-        )
-
-    html_body = f"""\
-<!DOCTYPE html>
+# ------------------------------------------------------------------------------
+# HTML TEMPLATE (inline CSS with #00008B verse box & #003366 reference)
+# ------------------------------------------------------------------------------
+HTML_TEMPLATE = Template("""<!DOCTYPE html>
 <html lang="en">
-  <head>
-    <meta charset="UTF-8">
-    <title>{safe_title}</title>
-  </head>
-  <body style="margin: 0; padding: 24px; background-color: #F9FAFB; font-family: Georgia, serif; color: #333333;">
-    <div style="max-width: 600px; margin: 0 auto; background-color: #FFFFFF; padding: 32px; border-radius: 8px; border: 1px solid #E5E7EB;">
-      <p style="margin: 0 0 6px 0; font-family: Arial, sans-serif; font-size: 12px; text-transform: uppercase; letter-spacing: 1px; color: #6B7280;">
-        Daily Devotional
-      </p>
-      <h2 style="margin: 0 0 16px 0; color: #1A252F; font-size: 24px; border-bottom: 1px solid #E5E7EB; padding-bottom: 12px;">
-        {safe_title}
-      </h2>
-      {verse_html}
-      <p style="font-size: 16px; line-height: 1.7; margin: 20px 0 0 0; color: #374151;">
-        {safe_message}
-      </p>
-    </div>
-  </body>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>$subject</title>
+</head>
+<body style="margin: 0; padding: 0; background-color: #f4f6f9; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #333333; line-height: 1.6;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color: #f4f6f9; padding: 24px 12px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width: 600px; background-color: #ffffff; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 6px rgba(0,0,0,0.06);">
+
+          <!-- Header -->
+          <tr>
+            <td style="background-color: #003366; padding: 28px 32px; text-align: left;">
+              <h1 style="margin: 0; font-size: 22px; font-weight: 700; color: #ffffff; letter-spacing: 0.3px;">Daily Grace Devotional</h1>
+              <p style="margin: 6px 0 0; font-size: 13px; color: #dbe4f0;">$subtitle</p>
+            </td>
+          </tr>
+
+          <!-- Content Area -->
+          <tr>
+            <td style="padding: 28px 32px;">
+
+              <!-- Today's Scripture Box -->
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-bottom: 24px; background-color: #f0f4fa; border-left: 4px solid #00008B; border-radius: 0 4px 4px 0;">
+                <tr>
+                  <td style="padding: 18px 20px;">
+                    <div style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 1px; color: #003366; margin-bottom: 8px;">Today's Scripture</div>
+                    <p style="margin: 0 0 10px; font-family: Georgia, 'Times New Roman', serif; font-size: 17px; font-style: italic; color: #00008B; line-height: 1.55;">
+                      &ldquo;$verse_text&rdquo;
+                    </p>
+                    <p style="margin: 0; font-size: 13px; font-weight: 700; color: #003366;">
+                      &mdash; $verse_ref
+                    </p>
+                  </td>
+                </tr>
+              </table>
+
+              <!-- Reflection -->
+              <h2 style="margin: 0 0 12px; font-size: 18px; font-weight: 700; color: #003366;">$title</h2>
+              $body_html
+
+              <!-- Prayer -->
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin: 24px 0; border-top: 1px solid #e5e9f0; border-bottom: 1px solid #e5e9f0;">
+                <tr>
+                  <td style="padding: 18px 0;">
+                    <h3 style="margin: 0 0 8px; font-size: 15px; font-weight: 700; color: #003366;">A Prayer for Today</h3>
+                    <p style="margin: 0; font-size: 15px; font-style: italic; color: #444444;">
+                      $prayer
+                    </p>
+                  </td>
+                </tr>
+              </table>
+
+              <!-- Put It Into Practice -->
+              $practice_html
+
+              <!-- Heart Check-In -->
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-top: 20px; background-color: #f8f9fb; border-radius: 6px; border: 1px solid #e5e9f0;">
+                <tr>
+                  <td style="padding: 18px 20px; text-align: center;">
+                    <h3 style="margin: 0 0 4px; font-size: 15px; font-weight: 700; color: #003366;">How is your heart today?</h3>
+                    <p style="margin: 0 0 10px; font-size: 13px; color: #666666;"><em>Need specific prayer? Just <strong>hit reply</strong> to this email&mdash;a real person reads every message.</em></p>
+                  </td>
+                </tr>
+              </table>
+
+            </td>
+          </tr>
+
+          <!-- Footer -->
+          <tr>
+            <td style="background-color: #f0f3f7; padding: 18px 32px; text-align: center; border-top: 1px solid #e5e9f0;">
+              <p style="margin: 0; font-size: 11px; color: #666666;">
+                You're receiving this because you subscribed to Daily Grace Devotional.
+              </p>
+            </td>
+          </tr>
+
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
 </html>
-"""
-    return text_body, html_body
+""")
 
 
-def load_recipients_from_db(conn) -> list[str]:
-    """Fetches all active recipient emails from the 'recipients' table."""
+# ------------------------------------------------------------------------------
+# HELPERS
+# ------------------------------------------------------------------------------
+def fetch_verse_text(verse_ref):
+    """Fetch full verse text from bible-api.com (BSB), falling back to verse_ref."""
+    if not verse_ref:
+        return ""
+    try:
+        encoded_ref = urllib.parse.quote(verse_ref.strip())
+        url = f"https://bible-api.com/{encoded_ref}?translation=bsb"
+        req = urllib.request.Request(url, headers={"User-Agent": "devotionEmail/1.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            text = (data.get("text") or "").strip()
+            return text if text else verse_ref
+    except Exception as exc:
+        print(f"[WARN] Could not fetch verse '{verse_ref}': {exc}. Falling back to reference.")
+        return verse_ref
+
+
+def format_paragraphs(text):
+    """Convert plain-text line breaks into spaced HTML <p> tags."""
+    if not text:
+        return ""
+    paragraphs = [p.strip() for p in text.strip().split("\n\n") if p.strip()]
+    if len(paragraphs) == 1:
+        paragraphs = [p.strip() for p in text.strip().splitlines() if p.strip()]
+    return "\n".join(
+        f'<p style="margin: 0 0 14px; font-size: 15px; color: #333333;">{html.escape(p)}</p>'
+        for p in paragraphs
+    )
+
+
+def build_email_content(devotional):
+    """Return (subject, plain_text, html_body) from a devotional DB row."""
+    title = (devotional.get("title") or "Today's Devotion").strip()
+    verse_ref = (devotional.get("verse_ref") or "").strip()
+    body = (devotional.get("body") or devotional.get("message") or "").strip()
+    prayer = (devotional.get("prayer") or "Lord, guide my steps today and fill me with Your peace. Amen.").strip()
+    challenge = (devotional.get("challenge") or "").strip()
+    subtitle = "3 min read &bull; Daily Encouragement"
+
+    verse_text = fetch_verse_text(verse_ref)
+    display_ref = f"{verse_ref} (BSB)" if verse_ref and "(BSB)" not in verse_ref else verse_ref
+    subject = f"{title} — Daily Grace Devotional"
+
+    # Plain-text fallback
+    plain_parts = [
+        f"{title}",
+        "=" * len(title),
+        "",
+        f'"{verse_text}"' if verse_text else "",
+        f"— {display_ref}" if display_ref else "",
+        "",
+        body,
+        "",
+        "A Prayer for Today:",
+        prayer,
+    ]
+    if challenge:
+        plain_parts.extend(["", f"Today's Challenge: {challenge}"])
+    plain_text = "\n".join(plain_parts).strip()
+
+    # Optional "Put It Into Practice" section
+    practice_html = ""
+    if challenge:
+        practice_html = f"""
+        <h3 style="margin: 0 0 10px; font-size: 15px; font-weight: 700; color: #003366;">Put It Into Practice</h3>
+        <ul style="margin: 0 0 16px; padding-left: 20px; font-size: 14px; color: #333333;">
+          <li style="margin-bottom: 6px;"><strong>Today's Challenge:</strong> {html.escape(challenge)}</li>
+        </ul>
+        """
+
+    html_body = HTML_TEMPLATE.substitute(
+        subject=html.escape(subject),
+        subtitle=subtitle,
+        verse_text=html.escape(verse_text),
+        verse_ref=html.escape(display_ref),
+        title=html.escape(title),
+        body_html=format_paragraphs(body),
+        prayer=html.escape(prayer),
+        practice_html=practice_html,
+    )
+
+    return subject, plain_text, html_body
+
+
+# ------------------------------------------------------------------------------
+# DATABASE & EMAIL PIPELINE
+# ------------------------------------------------------------------------------
+def get_next_devotional(conn):
     with conn.cursor() as cursor:
         cursor.execute(
             """
-            SELECT email
-            FROM recipients
-            WHERE is_active = 1
-            ORDER BY id ASC
-            """
-        )
-        rows = cursor.fetchall()
-        return [row["email"].strip() for row in rows if row["email"]]
-
-
-def get_next_devotional(conn) -> dict | None:
-    """Fetches a random devotional with the lowest used_count (unsent first)."""
-    with conn.cursor() as cursor:
-        cursor.execute(
-            """
-            SELECT id, title, message, verse_ref
-            FROM devotionals
-            ORDER BY used_count ASC, RAND()
+            SELECT * FROM devotionals
+            WHERE used_count = (SELECT MIN(used_count) FROM devotionals)
+            ORDER BY RAND()
             LIMIT 1
             """
         )
         return cursor.fetchone()
 
 
-def mark_devotional_sent(conn, devotional_id: int) -> None:
-    """Increments used_count and updates last_sent_at for the sent devotional."""
+def get_active_recipients(conn):
+    with conn.cursor() as cursor:
+        cursor.execute("SELECT email FROM recipients WHERE is_active = 1")
+        return [row["email"].strip() for row in cursor.fetchall() if row.get("email")]
+
+
+def mark_devotional_used(conn, devotional_id):
     with conn.cursor() as cursor:
         cursor.execute(
             """
             UPDATE devotionals
-            SET used_count = used_count + 1,
-                last_sent_at = NOW()
+            SET used_count = used_count + 1, last_sent_at = NOW()
             WHERE id = %s
             """,
             (devotional_id,),
@@ -176,23 +246,18 @@ def mark_devotional_sent(conn, devotional_id: int) -> None:
     conn.commit()
 
 
-def send_devotional_email(
-    subject: str, text_body: str, html_body: str, bcc_list: list[str]
-) -> None:
-    """Sends a multipart email (plain-text + HTML) via Gmail SMTP_SSL using Bcc."""
+def send_email(subject, plain_text, html_body, recipients):
     msg = EmailMessage()
-    msg["From"] = SENDER_EMAIL
-    msg["To"] = SENDER_EMAIL  # Keeps recipient addresses hidden from each other
-    msg["Bcc"] = ", ".join(bcc_list)
     msg["Subject"] = subject
+    msg["From"] = f"{SENDER_NAME} <{SENDER_EMAIL}>"
+    msg["To"] = SENDER_EMAIL
+    msg["Bcc"] = ", ".join(recipients)
 
-    msg.set_content(text_body)
+    msg.set_content(plain_text)
     msg.add_alternative(html_body, subtype="html")
 
     context = ssl.create_default_context()
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=context) as server:
-        # Uncomment below if you need to troubleshoot SMTP authentication
-        # server.set_debuglevel(1)
+    with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=context) as server:
         server.login(SENDER_EMAIL, APP_PASSWORD)
         server.send_message(msg)
 
@@ -200,44 +265,29 @@ def send_devotional_email(
 def main():
     conn = pymysql.connect(**DB_CONFIG)
     try:
-        recipients = load_recipients_from_db(conn)
-        if not recipients:
-            print("No active recipients found in the 'recipients' table. Aborting.")
-            return
-
         devotional = get_next_devotional(conn)
         if not devotional:
-            print("No devotionals found in the 'devotionals' table.")
+            print("[ERROR] No devotionals found in database.")
             return
 
-        verse_ref = (devotional.get("verse_ref") or "").strip()
-        verse_data = fetch_bible_verse(verse_ref) if verse_ref else None
+        recipients = get_active_recipients(conn)
+        if not recipients:
+            print("[ERROR] No active recipients found in database.")
+            return
 
-        subject = f"Daily Devotional: {devotional['title']}"
-        text_body, html_body = build_email_bodies(devotional, verse_data)
+        subject, plain_text, html_body = build_email_content(devotional)
 
         if DRY_RUN:
-            with open(PREVIEW_HTML_PATH, "w", encoding="utf-8") as f:
+            with open(PREVIEW_FILE, "w", encoding="utf-8") as f:
                 f.write(html_body)
-
-            print("=" * 60)
-            print("DRY RUN MODE — No email sent and used_count was NOT updated.")
-            print(f"Devotional ID : #{devotional['id']}")
-            print(f"Recipients    : {len(recipients)} active (Bcc)")
-            print(f"Subject       : {subject}")
-            print(f"HTML Preview  : Saved to {PREVIEW_HTML_PATH}")
-            print("-" * 60)
-            print(text_body)
-            print("=" * 60)
+            print(f"[DRY RUN] Subject: {subject}")
+            print(f"[DRY RUN] Recipients ({len(recipients)}): {', '.join(recipients)}")
+            print(f"[DRY RUN] Preview saved to {PREVIEW_FILE}. Database not updated.")
             return
 
-        send_devotional_email(subject, text_body, html_body, recipients)
-        mark_devotional_sent(conn, devotional["id"])
-
-        print(
-            f"Sent devotional #{devotional['id']} ('{devotional['title']}') "
-            f"to {len(recipients)} recipient(s) via Bcc."
-        )
+        send_email(subject, plain_text, html_body, recipients)
+        mark_devotional_used(conn, devotional["id"])
+        print(f"[SENT] Devotional ID {devotional['id']} sent to {len(recipients)} recipient(s).")
     finally:
         conn.close()
 
