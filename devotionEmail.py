@@ -25,9 +25,9 @@ DB_CONFIG = {
 
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
-SENDER_EMAIL = os.environ.get("DEVOTION_SENDER_EMAIL", "your_email@gmail.com")
+SENDER_EMAIL = os.environ.get("DEVOTION_SENDER_EMAIL", "mikehwsnow@gmail.com")
 SENDER_NAME = "Daily Grace Devotional"
-APP_PASSWORD = os.environ.get("DEVOTION_APP_PASSWORD", "your_16_char_app_password").replace(" ", "")
+APP_PASSWORD = os.environ.get("DEVOTION_APP_PASSWORD", "smqpvamodcpmfrkb").replace(" ", "")
 
 PREVIEW_FILE = "devotional_preview.html"
 
