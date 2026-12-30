@@ -1,6 +1,10 @@
+import json
 import os
 import smtplib
 import ssl
+import urllib.error
+import urllib.parse
+import urllib.request
 from email.message import EmailMessage
 import pymysql
 from pymysql.cursors import DictCursor
@@ -21,6 +25,29 @@ DB_CONFIG = {
     "charset": "utf8mb4",
     "cursorclass": DictCursor,
 }
+
+# Supported translations on bible-api.com include: "web" (default), "kjv", "asv", "bbe"
+BIBLE_TRANSLATION = os.getenv("BIBLE_TRANSLATION", "web")
+
+
+def fetch_bible_verse(verse_ref: str, translation: str = BIBLE_TRANSLATION) -> str | None:
+    """Fetches the full verse text from bible-api.com for a given reference."""
+    encoded_ref = urllib.parse.quote(verse_ref.strip())
+    url = f"https://bible-api.com/{encoded_ref}?translation={translation}"
+    req = urllib.request.Request(url, headers={"User-Agent": "DailyDevotionalScript/1.0"})
+
+    try:
+        with urllib.request.urlopen(req, timeout=10) as response:
+            data = json.loads(response.read().decode("utf-8"))
+            text = (data.get("text") or "").strip()
+            reference = (data.get("reference") or verse_ref).strip()
+            trans_name = (data.get("translation_id") or translation).upper()
+            if text:
+                return f'"{text}"\n— {reference} ({trans_name})'
+    except (urllib.error.URLError, json.JSONDecodeError, TimeoutError) as e:
+        print(f"Warning: Could not fetch verse text for '{verse_ref}': {e}")
+
+    return None
 
 
 def load_recipients_from_db(conn) -> list[str]:
@@ -97,8 +124,14 @@ def main():
             print("No devotionals found in the 'devotionals' table.")
             return
 
+        verse_ref = (devotional.get("verse_ref") or "").strip()
+        verse_block = ""
+        if verse_ref:
+            fetched_verse = fetch_bible_verse(verse_ref)
+            verse_block = f"{fetched_verse}\n\n" if fetched_verse else f"{verse_ref}\n\n"
+
         subject = f"Daily Devotional: {devotional['title']}"
-        body = f"{devotional['title']}\n\n{devotional['message']}\n"
+        body = f"{devotional['title']}\n\n{verse_block}{devotional['message']}\n"
 
         send_devotional_email(subject, body, recipients)
         mark_devotional_sent(conn, devotional["id"])
