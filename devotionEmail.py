@@ -23,6 +23,7 @@ DB_CONFIG = {
     "cursorclass": pymysql.cursors.DictCursor,
 }
 
+
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
 SENDER_EMAIL = os.environ.get("DEVOTION_SENDER_EMAIL", "mikehwsnow@gmail.com")
