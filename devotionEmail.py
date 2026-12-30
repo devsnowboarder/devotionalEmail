@@ -1,3 +1,4 @@
+import html
 import json
 import os
 import smtplib
@@ -14,6 +15,11 @@ SENDER_EMAIL = os.getenv("GMAIL_USER", "mikehwsnow@gmail.com")
 # 16-character Gmail App Password with no spaces
 APP_PASSWORD = os.getenv("GMAIL_APP_PASSWORD", "yislfiebornyquxj").replace(" ", "")
 
+# --- Dry Run Configuration ---
+# Set DRY_RUN=1 (or true/yes) in your environment to preview without sending
+DRY_RUN = os.getenv("DRY_RUN", "false").strip().lower() in ("1", "true", "yes")
+PREVIEW_HTML_PATH = "devotional_preview.html"
+
 # --- MySQL Configuration ---
 # Use "fastsnowboarder.com" when running locally on your Mac.
 # Use "localhost" if running directly on the server via SSH or cron.
@@ -26,12 +32,12 @@ DB_CONFIG = {
     "cursorclass": DictCursor,
 }
 
-# Supported translations on bible-api.com include: "web" (default), "kjv", "asv", "bbe"
-BIBLE_TRANSLATION = os.getenv("BIBLE_TRANSLATION", "web")
+# Supported translations on bible-api.com include: "web", "bsb", "kjv", "asv", "bbe"
+BIBLE_TRANSLATION = os.getenv("BIBLE_TRANSLATION", "bsb")
 
 
-def fetch_bible_verse(verse_ref: str, translation: str = BIBLE_TRANSLATION) -> str | None:
-    """Fetches the full verse text from bible-api.com for a given reference."""
+def fetch_bible_verse(verse_ref: str, translation: str = BIBLE_TRANSLATION) -> dict | None:
+    """Fetches verse text and metadata from bible-api.com for a given reference."""
     encoded_ref = urllib.parse.quote(verse_ref.strip())
     url = f"https://bible-api.com/{encoded_ref}?translation={translation}"
     req = urllib.request.Request(url, headers={"User-Agent": "DailyDevotionalScript/1.0"})
@@ -43,11 +49,87 @@ def fetch_bible_verse(verse_ref: str, translation: str = BIBLE_TRANSLATION) -> s
             reference = (data.get("reference") or verse_ref).strip()
             trans_name = (data.get("translation_id") or translation).upper()
             if text:
-                return f'"{text}"\n— {reference} ({trans_name})'
+                return {
+                    "text": text,
+                    "reference": reference,
+                    "translation": trans_name,
+                }
     except (urllib.error.URLError, json.JSONDecodeError, TimeoutError) as e:
         print(f"Warning: Could not fetch verse text for '{verse_ref}': {e}")
 
     return None
+
+
+def build_email_bodies(devotional: dict, verse_data: dict | None) -> tuple[str, str]:
+    """Returns (text_body, html_body) for a devotional record."""
+    title = devotional["title"].strip()
+    message = devotional["message"].strip()
+    verse_ref = (devotional.get("verse_ref") or "").strip()
+
+    # Plain-text version
+    if verse_data:
+        verse_text = (
+            f'"{verse_data["text"]}"\n'
+            f'— {verse_data["reference"]} ({verse_data["translation"]})\n\n'
+        )
+    elif verse_ref:
+        verse_text = f"{verse_ref}\n\n"
+    else:
+        verse_text = ""
+
+    text_body = f"{title}\n\n{verse_text}{message}\n"
+
+    # Safely escape content for HTML and preserve line breaks
+    safe_title = html.escape(title)
+    safe_message = html.escape(message).replace("\n", "<br>\n")
+
+    verse_html = ""
+    if verse_data:
+        safe_v_text = html.escape(verse_data["text"]).replace("\n", "<br>\n")
+        safe_v_ref = html.escape(f'{verse_data["reference"]} ({verse_data["translation"]})')
+        verse_html = (
+            '<div style="margin: 20px 0; padding: 16px 20px; '
+            'border-left: 4px solid #00008B; background-color: #F4F7FA; '
+            'border-radius: 0 6px 6px 0;">'
+            f'<p style="margin: 0 0 8px 0; color: #00008B; font-style: italic; font-size: 16px; line-height: 1.6;">'
+            f'&ldquo;{safe_v_text}&rdquo;</p>'
+            f'<p style="margin: 0; color: #003366; font-size: 14px; font-weight: bold;">'
+            f'&mdash; {safe_v_ref}</p>'
+            '</div>'
+        )
+    elif verse_ref:
+        safe_ref = html.escape(verse_ref)
+        verse_html = (
+            '<div style="margin: 20px 0; padding: 12px 16px; '
+            'border-left: 4px solid #00008B; background-color: #F4F7FA; '
+            'color: #00008B; font-weight: bold; font-size: 15px;">'
+            f'{safe_ref}</div>'
+        )
+
+    html_body = f"""\
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <title>{safe_title}</title>
+  </head>
+  <body style="margin: 0; padding: 24px; background-color: #F9FAFB; font-family: Georgia, serif; color: #333333;">
+    <div style="max-width: 600px; margin: 0 auto; background-color: #FFFFFF; padding: 32px; border-radius: 8px; border: 1px solid #E5E7EB;">
+      <p style="margin: 0 0 6px 0; font-family: Arial, sans-serif; font-size: 12px; text-transform: uppercase; letter-spacing: 1px; color: #6B7280;">
+        Daily Devotional
+      </p>
+      <h2 style="margin: 0 0 16px 0; color: #1A252F; font-size: 24px; border-bottom: 1px solid #E5E7EB; padding-bottom: 12px;">
+        {safe_title}
+      </h2>
+      {verse_html}
+      <p style="font-size: 16px; line-height: 1.7; margin: 20px 0 0 0; color: #374151;">
+        {safe_message}
+      </p>
+    </div>
+  </body>
+</html>
+"""
+    return text_body, html_body
 
 
 def load_recipients_from_db(conn) -> list[str]:
@@ -94,14 +176,18 @@ def mark_devotional_sent(conn, devotional_id: int) -> None:
     conn.commit()
 
 
-def send_devotional_email(subject: str, body: str, bcc_list: list[str]) -> None:
-    """Sends the email via Gmail SMTP_SSL (port 465) using Bcc to hide recipients."""
+def send_devotional_email(
+    subject: str, text_body: str, html_body: str, bcc_list: list[str]
+) -> None:
+    """Sends a multipart email (plain-text + HTML) via Gmail SMTP_SSL using Bcc."""
     msg = EmailMessage()
     msg["From"] = SENDER_EMAIL
     msg["To"] = SENDER_EMAIL  # Keeps recipient addresses hidden from each other
     msg["Bcc"] = ", ".join(bcc_list)
     msg["Subject"] = subject
-    msg.set_content(body)
+
+    msg.set_content(text_body)
+    msg.add_alternative(html_body, subtype="html")
 
     context = ssl.create_default_context()
     with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=context) as server:
@@ -125,15 +211,27 @@ def main():
             return
 
         verse_ref = (devotional.get("verse_ref") or "").strip()
-        verse_block = ""
-        if verse_ref:
-            fetched_verse = fetch_bible_verse(verse_ref)
-            verse_block = f"{fetched_verse}\n\n" if fetched_verse else f"{verse_ref}\n\n"
+        verse_data = fetch_bible_verse(verse_ref) if verse_ref else None
 
         subject = f"Daily Devotional: {devotional['title']}"
-        body = f"{devotional['title']}\n\n{verse_block}{devotional['message']}\n"
+        text_body, html_body = build_email_bodies(devotional, verse_data)
 
-        send_devotional_email(subject, body, recipients)
+        if DRY_RUN:
+            with open(PREVIEW_HTML_PATH, "w", encoding="utf-8") as f:
+                f.write(html_body)
+
+            print("=" * 60)
+            print("DRY RUN MODE — No email sent and used_count was NOT updated.")
+            print(f"Devotional ID : #{devotional['id']}")
+            print(f"Recipients    : {len(recipients)} active (Bcc)")
+            print(f"Subject       : {subject}")
+            print(f"HTML Preview  : Saved to {PREVIEW_HTML_PATH}")
+            print("-" * 60)
+            print(text_body)
+            print("=" * 60)
+            return
+
+        send_devotional_email(subject, text_body, html_body, recipients)
         mark_devotional_sent(conn, devotional["id"])
 
         print(
