@@ -7,22 +7,23 @@ import urllib.parse
 import urllib.request
 from email.message import EmailMessage
 from string import Template
+
+import certifi
 import pymysql
 
 # ------------------------------------------------------------------------------
 # CONFIGURATION
 # ------------------------------------------------------------------------------
-DRY_RUN = False  # Set to False to actually send emails and update used_count
+DRY_RUN = False  # Set to True to preview HTML locally without sending emails
 
 DB_CONFIG = {
-    "host": os.environ.get("DEVOTION_DB_HOST", "fastsnowboarder.com"),  # use fastsnowboarder.com remotely
+    "host": os.environ.get("DEVOTION_DB_HOST", "fastsnowboarder.com"),
     "user": os.environ.get("DEVOTION_DB_USER", "fastsnow_devotion"),
     "password": os.environ.get("DEVOTION_DB_PASS", "password123123"),
     "database": os.environ.get("DEVOTION_DB_NAME", "fastsnow_devotion"),
     "charset": "utf8mb4",
     "cursorclass": pymysql.cursors.DictCursor,
 }
-
 
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
@@ -78,6 +79,9 @@ HTML_TEMPLATE = Template("""<!DOCTYPE html>
               <!-- Reflection -->
               <h2 style="margin: 0 0 12px; font-size: 18px; font-weight: 700; color: #003366;">$title</h2>
               $body_html
+
+              <!-- Other Helpful Verses -->
+              $related_verses_html
 
               <!-- Prayer -->
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin: 24px 0; border-top: 1px solid #e5e9f0; border-bottom: 1px solid #e5e9f0;">
@@ -136,10 +140,11 @@ def fetch_verse_text(verse_ref):
         encoded_ref = urllib.parse.quote(verse_ref.strip())
         url = f"https://bible-api.com/{encoded_ref}?translation=bsb"
         req = urllib.request.Request(url, headers={"User-Agent": "devotionEmail/1.0"})
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+        with urllib.request.urlopen(req, timeout=10, context=ssl_ctx) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             text = (data.get("text") or "").strip()
-            return text if text else verse_ref
+            return " ".join(text.split()) if text else verse_ref
     except Exception as exc:
         print(f"[WARN] Could not fetch verse '{verse_ref}': {exc}. Falling back to reference.")
         return verse_ref
@@ -158,6 +163,54 @@ def format_paragraphs(text):
     )
 
 
+def parse_verse_refs(raw_refs):
+    """Split semicolon- or comma-separated verse references cleanly."""
+    if not raw_refs:
+        return []
+    delimiter = ";" if ";" in raw_refs else ","
+    return [r.strip() for r in raw_refs.split(delimiter) if r.strip()]
+
+
+def build_related_verses_section(raw_refs):
+    """Return (plain_text_block, html_block) for additional helpful Bible verses."""
+    refs = parse_verse_refs(raw_refs)
+    if not refs:
+        return "", ""
+
+    plain_lines = ["", "Other Helpful Verses (BSB):"]
+    html_items = []
+
+    for ref in refs:
+        text = fetch_verse_text(ref)
+        plain_lines.append(f'- {ref}: "{text}"')
+        html_items.append(
+            f"""
+            <li style="margin-bottom: 10px;">
+              <strong style="color: #003366;">{html.escape(ref)}:</strong>
+              <span style="font-family: Georgia, 'Times New Roman', serif; font-style: italic; color: #00008B;">
+                &ldquo;{html.escape(text)}&rdquo;
+              </span>
+            </li>
+            """
+        )
+
+    html_block = f"""
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin: 22px 0; background-color: #f8f9fb; border-left: 3px solid #003366; border-radius: 0 4px 4px 0;">
+      <tr>
+        <td style="padding: 16px 20px;">
+          <h3 style="margin: 0 0 10px; font-size: 14px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px; color: #003366;">
+            Other Helpful Verses
+          </h3>
+          <ul style="margin: 0; padding-left: 18px; font-size: 14px; line-height: 1.5; color: #333333;">
+            {"".join(html_items)}
+          </ul>
+        </td>
+      </tr>
+    </table>
+    """
+    return "\n".join(plain_lines), html_block
+
+
 def build_email_content(devotional):
     """Return (subject, plain_text, html_body) from a devotional DB row."""
     title = (devotional.get("title") or "Today's Devotion").strip()
@@ -165,11 +218,14 @@ def build_email_content(devotional):
     body = (devotional.get("body") or devotional.get("message") or "").strip()
     prayer = (devotional.get("prayer") or "Lord, guide my steps today and fill me with Your peace. Amen.").strip()
     challenge = (devotional.get("challenge") or "").strip()
+    related_raw = (devotional.get("related_verses") or "").strip()
     subtitle = "3 min read &bull; Daily Encouragement"
 
     verse_text = fetch_verse_text(verse_ref)
     display_ref = f"{verse_ref} (BSB)" if verse_ref and "(BSB)" not in verse_ref else verse_ref
     subject = f"{title} — Daily Grace Devotional"
+
+    related_plain, related_verses_html = build_related_verses_section(related_raw)
 
     # Plain-text fallback
     plain_parts = [
@@ -180,10 +236,14 @@ def build_email_content(devotional):
         f"— {display_ref}" if display_ref else "",
         "",
         body,
+    ]
+    if related_plain:
+        plain_parts.append(related_plain)
+    plain_parts.extend([
         "",
         "A Prayer for Today:",
         prayer,
-    ]
+    ])
     if challenge:
         plain_parts.extend(["", f"Today's Challenge: {challenge}"])
     plain_text = "\n".join(plain_parts).strip()
@@ -205,6 +265,7 @@ def build_email_content(devotional):
         verse_ref=html.escape(display_ref),
         title=html.escape(title),
         body_html=format_paragraphs(body),
+        related_verses_html=related_verses_html,
         prayer=html.escape(prayer),
         practice_html=practice_html,
     )
@@ -257,7 +318,7 @@ def send_email(subject, plain_text, html_body, recipients):
     msg.set_content(plain_text)
     msg.add_alternative(html_body, subtype="html")
 
-    context = ssl.create_default_context()
+    context = ssl.create_default_context(cafile=certifi.where())
     with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=context) as server:
         server.login(SENDER_EMAIL, APP_PASSWORD)
         server.send_message(msg)
@@ -282,7 +343,7 @@ def main():
             with open(PREVIEW_FILE, "w", encoding="utf-8") as f:
                 f.write(html_body)
             print(f"[DRY RUN] Subject: {subject}")
-            print(f"[DRY RUN] Recipients ({len(recipients)}): {', '.join(recipients)}")
+            print(f"[DRY RUN] Recipients count: {len(recipients)}")
             print(f"[DRY RUN] Preview saved to {PREVIEW_FILE}. Database not updated.")
             return
 
