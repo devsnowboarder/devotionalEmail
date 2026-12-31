@@ -62,19 +62,7 @@ HTML_TEMPLATE = Template("""<!DOCTYPE html>
             <td style="padding: 28px 32px;">
 
               <!-- Today's Scripture Box -->
-              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-bottom: 24px; background-color: #f0f4fa; border-left: 4px solid #00008B; border-radius: 0 4px 4px 0;">
-                <tr>
-                  <td style="padding: 18px 20px;">
-                    <div style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 1px; color: #003366; margin-bottom: 8px;">Today's Scripture</div>
-                    <p style="margin: 0 0 10px; font-family: Georgia, 'Times New Roman', serif; font-size: 17px; font-style: italic; color: #00008B; line-height: 1.55;">
-                      &ldquo;$verse_text&rdquo;
-                    </p>
-                    <p style="margin: 0; font-size: 13px; font-weight: 700; color: #003366;">
-                      &mdash; $verse_ref
-                    </p>
-                  </td>
-                </tr>
-              </table>
+              $scripture_box_html
 
               <!-- Reflection -->
               <h2 style="margin: 0 0 12px; font-size: 18px; font-weight: 700; color: #003366;">$title</h2>
@@ -211,20 +199,49 @@ def build_related_verses_section(raw_refs):
     return "\n".join(plain_lines), html_block
 
 
+def build_scripture_box(verse_text, display_ref):
+    """Render Today's Scripture box only when a verse is present."""
+    if not verse_text and not display_ref:
+        return ""
+    return f"""
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-bottom: 24px; background-color: #f0f4fa; border-left: 4px solid #00008B; border-radius: 0 4px 4px 0;">
+      <tr>
+        <td style="padding: 18px 20px;">
+          <div style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 1px; color: #003366; margin-bottom: 8px;">Today's Scripture</div>
+          <p style="margin: 0 0 10px; font-family: Georgia, 'Times New Roman', serif; font-size: 17px; font-style: italic; color: #00008B; line-height: 1.55;">
+            &ldquo;{html.escape(verse_text)}&rdquo;
+          </p>
+          <p style="margin: 0; font-size: 13px; font-weight: 700; color: #003366;">
+            &mdash; {html.escape(display_ref)}
+          </p>
+        </td>
+      </tr>
+    </table>
+    """
+
+
 def build_email_content(devotional):
     """Return (subject, plain_text, html_body) from a devotional DB row."""
     title = (devotional.get("title") or "Today's Devotion").strip()
-    verse_ref = (devotional.get("verse_ref") or "").strip()
+    verse_ref = (
+        devotional.get("verse_ref")
+        or devotional.get("verse")
+        or devotional.get("scripture")
+        or devotional.get("bible_verse")
+        or devotional.get("reference")
+        or ""
+    ).strip()
     body = (devotional.get("body") or devotional.get("message") or "").strip()
     prayer = (devotional.get("prayer") or "Lord, guide my steps today and fill me with Your peace. Amen.").strip()
     challenge = (devotional.get("challenge") or "").strip()
     related_raw = (devotional.get("related_verses") or "").strip()
     subtitle = "3 min read &bull; Daily Encouragement"
 
-    verse_text = fetch_verse_text(verse_ref)
+    verse_text = fetch_verse_text(verse_ref) if verse_ref else ""
     display_ref = f"{verse_ref} (BSB)" if verse_ref and "(BSB)" not in verse_ref else verse_ref
     subject = f"{title} — Daily Grace Devotional"
 
+    scripture_box_html = build_scripture_box(verse_text, display_ref)
     related_plain, related_verses_html = build_related_verses_section(related_raw)
 
     # Plain-text fallback
@@ -232,11 +249,14 @@ def build_email_content(devotional):
         f"{title}",
         "=" * len(title),
         "",
-        f'"{verse_text}"' if verse_text else "",
-        f"— {display_ref}" if display_ref else "",
-        "",
-        body,
     ]
+    if verse_text:
+        plain_parts.append(f'"{verse_text}"')
+    if display_ref:
+        plain_parts.append(f"— {display_ref}")
+    if verse_text or display_ref:
+        plain_parts.append("")
+    plain_parts.append(body)
     if related_plain:
         plain_parts.append(related_plain)
     plain_parts.extend([
@@ -261,8 +281,7 @@ def build_email_content(devotional):
     html_body = HTML_TEMPLATE.substitute(
         subject=html.escape(subject),
         subtitle=subtitle,
-        verse_text=html.escape(verse_text),
-        verse_ref=html.escape(display_ref),
+        scripture_box_html=scripture_box_html,
         title=html.escape(title),
         body_html=format_paragraphs(body),
         related_verses_html=related_verses_html,
