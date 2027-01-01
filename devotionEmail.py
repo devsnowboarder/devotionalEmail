@@ -72,7 +72,7 @@ HTML_TEMPLATE = Template("""<!DOCTYPE html>
           <tr>
             <td style="padding: 28px 32px;">
 
-              <!-- Inline Audio Player / Callout -->
+              <!-- Audio Attachment Notice -->
               $audio_banner_html
 
               <!-- Today's Scripture Box -->
@@ -302,24 +302,14 @@ def build_email_content(devotional):
         script_parts.append(f"Today's challenge. {challenge}")
     audio_script = " ".join(script_parts)
 
-    # Inline audio player banner shown at the top of the email when audio is enabled
+    # Clean audio attachment notice (no broken <audio> tag in Gmail/Outlook)
     audio_banner_html = ""
     if ENABLE_AUDIO and HAS_EDGE_TTS:
         audio_banner_html = """
         <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-bottom: 20px; background-color: #eef5ff; border: 1px solid #cdddf5; border-radius: 6px;">
           <tr>
-            <td style="padding: 14px 18px; font-size: 13px; color: #003366;">
-              <div style="font-weight: 700; margin-bottom: 8px; font-size: 14px;">
-                &#127911; Listen to Today's Devotional
-              </div>
-              <audio controls style="width: 100%; height: 36px; margin-bottom: 6px;">
-                <source src="todays_devotional.mp3" type="audio/mpeg">
-                <source src="cid:todays_devotional_audio" type="audio/mpeg">
-                Your email app doesn't support inline audio.
-              </audio>
-              <div style="font-size: 12px; color: #4a607a;">
-                If the player doesn't appear in Gmail or Outlook, tap the attached <strong>todays_devotional.mp3</strong> file below to listen.
-              </div>
+            <td style="padding: 12px 18px; font-size: 13px; color: #003366;">
+              &#127911; <strong>Audio Included:</strong> Tap the attached <em>todays_devotional.mp3</em> file to listen on the go.
             </td>
           </tr>
         </table>
@@ -426,7 +416,6 @@ def send_email(subject, plain_text, html_body, recipients, audio_path=None):
                 maintype="audio",
                 subtype="mpeg",
                 filename=os.path.basename(audio_path),
-                cid="todays_devotional_audio",
             )
 
     context = ssl.create_default_context(cafile=certifi.where())
@@ -468,7 +457,6 @@ def main():
         if not DRY_RUN:
             cleanup_audio_file(audio_path)
         conn.close()
-
 
 if __name__ == "__main__":
     main()
