@@ -1,3 +1,4 @@
+import asyncio
 import html
 import json
 import os
@@ -11,10 +12,19 @@ from string import Template
 import certifi
 import pymysql
 
+# Optional TTS import (pip install edge-tts)
+try:
+    import edge_tts
+    HAS_EDGE_TTS = True
+except ImportError:
+    HAS_EDGE_TTS = False
+
 # ------------------------------------------------------------------------------
 # CONFIGURATION
 # ------------------------------------------------------------------------------
-DRY_RUN = False  # Set to True to preview HTML locally without sending emails
+DRY_RUN = False       # Set to True to preview HTML & audio locally without sending emails
+ENABLE_AUDIO = True   # Set to True to generate and attach an MP3 voice narration
+TTS_VOICE = "en-US-AriaNeural"  # Other good options: "en-US-GuyNeural", "en-US-JennyNeural"
 
 DB_CONFIG = {
     "host": os.environ.get("DEVOTION_DB_HOST", "fastsnowboarder.com"),
@@ -32,6 +42,7 @@ SENDER_NAME = "Daily Grace Devotional"
 APP_PASSWORD = os.environ.get("DEVOTION_APP_PASSWORD", "smqpvamodcpmfrkb").replace(" ", "")
 
 PREVIEW_FILE = "devotional_preview.html"
+AUDIO_FILE = "todays_devotional.mp3"
 
 # ------------------------------------------------------------------------------
 # HTML TEMPLATE (inline CSS with #00008B verse box & #003366 reference)
@@ -60,6 +71,9 @@ HTML_TEMPLATE = Template("""<!DOCTYPE html>
           <!-- Content Area -->
           <tr>
             <td style="padding: 28px 32px;">
+
+              <!-- Inline Audio Player / Callout -->
+              $audio_banner_html
 
               <!-- Today's Scripture Box -->
               $scripture_box_html
@@ -120,6 +134,37 @@ HTML_TEMPLATE = Template("""<!DOCTYPE html>
 # ------------------------------------------------------------------------------
 # HELPERS
 # ------------------------------------------------------------------------------
+async def _generate_tts_file(text, output_path, voice):
+    communicate = edge_tts.Communicate(text, voice)
+    await communicate.save(output_path)
+
+
+def create_audio_narration(script_text, output_path=AUDIO_FILE):
+    """Generate an MP3 narration using edge-tts. Returns path on success, else None."""
+    if not ENABLE_AUDIO:
+        return None
+    if not HAS_EDGE_TTS:
+        print("[WARN] edge-tts is not installed. Run: pip install edge-tts. Skipping audio.")
+        return None
+    try:
+        asyncio.run(_generate_tts_file(script_text, output_path, TTS_VOICE))
+        print(f"[AUDIO] Generated voice narration: {output_path}")
+        return output_path
+    except Exception as exc:
+        print(f"[WARN] Could not generate audio narration: {exc}")
+        return None
+
+
+def cleanup_audio_file(audio_path):
+    """Delete the temporary MP3 file if it exists."""
+    if audio_path and os.path.exists(audio_path):
+        try:
+            os.remove(audio_path)
+            print(f"[CLEANUP] Deleted temporary audio file: {audio_path}")
+        except OSError as exc:
+            print(f"[WARN] Could not delete audio file '{audio_path}': {exc}")
+
+
 def fetch_verse_text(verse_ref):
     """Fetch full verse text from bible-api.com (BSB), falling back to verse_ref."""
     if not verse_ref:
@@ -221,7 +266,7 @@ def build_scripture_box(verse_text, display_ref):
 
 
 def build_email_content(devotional):
-    """Return (subject, plain_text, html_body) from a devotional DB row."""
+    """Return (subject, plain_text, html_body, audio_script) from a devotional DB row."""
     title = (devotional.get("title") or "Today's Devotion").strip()
     verse_ref = (
         devotional.get("verse_ref")
@@ -243,6 +288,42 @@ def build_email_content(devotional):
 
     scripture_box_html = build_scripture_box(verse_text, display_ref)
     related_plain, related_verses_html = build_related_verses_section(related_raw)
+
+    # Clean spoken script for TTS narration
+    script_parts = [f"Daily Grace Devotional. {title}."]
+    if verse_text and verse_ref:
+        script_parts.append(f"Today's scripture is from {verse_ref}. {verse_text}")
+    elif verse_text:
+        script_parts.append(verse_text)
+    if body:
+        script_parts.append(body)
+    script_parts.append(f"Let us pray. {prayer}")
+    if challenge:
+        script_parts.append(f"Today's challenge. {challenge}")
+    audio_script = " ".join(script_parts)
+
+    # Inline audio player banner shown at the top of the email when audio is enabled
+    audio_banner_html = ""
+    if ENABLE_AUDIO and HAS_EDGE_TTS:
+        audio_banner_html = """
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-bottom: 20px; background-color: #eef5ff; border: 1px solid #cdddf5; border-radius: 6px;">
+          <tr>
+            <td style="padding: 14px 18px; font-size: 13px; color: #003366;">
+              <div style="font-weight: 700; margin-bottom: 8px; font-size: 14px;">
+                &#127911; Listen to Today's Devotional
+              </div>
+              <audio controls style="width: 100%; height: 36px; margin-bottom: 6px;">
+                <source src="todays_devotional.mp3" type="audio/mpeg">
+                <source src="cid:todays_devotional_audio" type="audio/mpeg">
+                Your email app doesn't support inline audio.
+              </audio>
+              <div style="font-size: 12px; color: #4a607a;">
+                If the player doesn't appear in Gmail or Outlook, tap the attached <strong>todays_devotional.mp3</strong> file below to listen.
+              </div>
+            </td>
+          </tr>
+        </table>
+        """
 
     # Plain-text fallback
     plain_parts = [
@@ -281,6 +362,7 @@ def build_email_content(devotional):
     html_body = HTML_TEMPLATE.substitute(
         subject=html.escape(subject),
         subtitle=subtitle,
+        audio_banner_html=audio_banner_html,
         scripture_box_html=scripture_box_html,
         title=html.escape(title),
         body_html=format_paragraphs(body),
@@ -289,7 +371,7 @@ def build_email_content(devotional):
         practice_html=practice_html,
     )
 
-    return subject, plain_text, html_body
+    return subject, plain_text, html_body, audio_script
 
 
 # ------------------------------------------------------------------------------
@@ -327,7 +409,7 @@ def mark_devotional_used(conn, devotional_id):
     conn.commit()
 
 
-def send_email(subject, plain_text, html_body, recipients):
+def send_email(subject, plain_text, html_body, recipients, audio_path=None):
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = f"{SENDER_NAME} <{SENDER_EMAIL}>"
@@ -337,6 +419,16 @@ def send_email(subject, plain_text, html_body, recipients):
     msg.set_content(plain_text)
     msg.add_alternative(html_body, subtype="html")
 
+    if audio_path and os.path.exists(audio_path):
+        with open(audio_path, "rb") as f:
+            msg.add_attachment(
+                f.read(),
+                maintype="audio",
+                subtype="mpeg",
+                filename=os.path.basename(audio_path),
+                cid="todays_devotional_audio",
+            )
+
     context = ssl.create_default_context(cafile=certifi.where())
     with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=context) as server:
         server.login(SENDER_EMAIL, APP_PASSWORD)
@@ -345,6 +437,7 @@ def send_email(subject, plain_text, html_body, recipients):
 
 def main():
     conn = pymysql.connect(**DB_CONFIG)
+    audio_path = None
     try:
         devotional = get_next_devotional(conn)
         if not devotional:
@@ -356,20 +449,24 @@ def main():
             print("[ERROR] No active recipients found in database.")
             return
 
-        subject, plain_text, html_body = build_email_content(devotional)
+        subject, plain_text, html_body, audio_script = build_email_content(devotional)
+        audio_path = create_audio_narration(audio_script)
 
         if DRY_RUN:
             with open(PREVIEW_FILE, "w", encoding="utf-8") as f:
                 f.write(html_body)
             print(f"[DRY RUN] Subject: {subject}")
             print(f"[DRY RUN] Recipients count: {len(recipients)}")
+            print(f"[DRY RUN] Audio file: {audio_path or 'None'} (kept for local preview)")
             print(f"[DRY RUN] Preview saved to {PREVIEW_FILE}. Database not updated.")
             return
 
-        send_email(subject, plain_text, html_body, recipients)
+        send_email(subject, plain_text, html_body, recipients, audio_path=audio_path)
         mark_devotional_used(conn, devotional["id"])
         print(f"[SENT] Devotional ID {devotional['id']} sent to {len(recipients)} recipient(s).")
     finally:
+        if not DRY_RUN:
+            cleanup_audio_file(audio_path)
         conn.close()
 
 
